@@ -17,6 +17,7 @@ import ac.grim.grimac.utils.anticheat.update.RotationUpdate;
 import ac.grim.grimac.utils.data.PacketStateData;
 import ac.grim.grimac.utils.data.RotationData;
 import ac.grim.grimac.utils.data.VehicleData;
+import ac.grim.grimac.utils.latency.CompensatedFireworks;
 import ac.grim.grimac.utils.math.Vector3dm;
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.PacketEventsAPI;
@@ -73,6 +74,7 @@ class CheckManagerListenerTest {
         set(GrimPlayer.class, player, "lastTransactionReceived", new AtomicInteger());
         set(GrimPlayer.class, player, "filterMojangStupidityOnMojangStupidity", new Vector3dm());
         set(GrimPlayer.class, player, "lastInstanceManager", mock(LastInstanceManager.class));
+        set(GrimPlayer.class, player, "fireworks", new CompensatedFireworks(player));
         set(GrimPlayer.class, player, "uncertaintyHandler", new UncertaintyHandler(player));
         set(GrimPlayer.class, player, "vehicleData", new VehicleData());
         set(GrimPlayer.class, player, "placeUseItemPackets", new LinkedBlockingQueue<>());
