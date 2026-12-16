@@ -94,8 +94,10 @@ public class ExplosionHandler extends Check implements PacketSendListener, PostP
         }
 
         player.sendTransaction();
+        int worldGeneration = player.compensatedWorld.getWorldGeneration();
 
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+        player.latencyUtils.addRealTimeTask(player.compensatedWorld.getWorldTaskTransaction(), () -> {
+            if (worldGeneration < player.compensatedWorld.getAppliedWorldGeneration()) return;
             for (Vector3i record : explosion.getRecords()) {
                 // Null OR not flip redstone blocks, then set to air
                 if (blockInteraction != WrapperPlayServerExplosion.BlockInteraction.TRIGGER_BLOCKS) {

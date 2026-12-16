@@ -4,7 +4,6 @@ import ac.grim.grimac.GrimAPI;
 import ac.grim.grimac.checks.impl.badpackets.*;
 import ac.grim.grimac.checks.impl.elytra.ElytraC;
 import ac.grim.grimac.player.GrimPlayer;
-import ac.grim.grimac.utils.chunks.ChunkSectionCache;
 import ac.grim.grimac.utils.data.KnownInput;
 import ac.grim.grimac.utils.data.SprintingState;
 import ac.grim.grimac.utils.data.TrackerData;
@@ -19,6 +18,7 @@ import com.github.retrooper.packetevents.manager.server.ServerVersion;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
+import com.github.retrooper.packetevents.protocol.world.dimension.DimensionType;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerJoinGame;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerRespawn;
@@ -123,6 +123,7 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
             player.entityID = joinGame.getEntityId();
             player.dimensionType = joinGame.getDimensionType();
             player.worldName = joinGame.getWorldName();
+            player.compensatedWorld.setLastSentWorld(joinGame.getDimensionType(), joinGame.getWorldName());
 
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_15)
                     && event.getServerVersion().isNewerThanOrEquals(ServerVersion.V_1_15)) {
@@ -149,9 +150,15 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
             player.getSetbackTeleportUtil().hasAcceptedSpawnTeleport = false;
             player.getSetbackTeleportUtil().lastKnownGoodPosition = null;
 
-            // clear server entity positions when the world changes
-            if (isWorldChange(player, respawn)) {
+            final boolean worldChange = isWorldChange(player, respawn);
+            player.compensatedWorld.setLastSentWorld(respawn.getDimensionType(), respawn.getWorldName().orElse(null));
+            final int targetGeneration;
+            if (worldChange) {
+                targetGeneration = player.compensatedWorld.advanceWorldGeneration(player.lastTransactionSent.get() + 1);
+                // clear server entity positions when the world changes
                 player.compensatedEntities.serverPositionsMap.clear();
+            } else {
+                targetGeneration = player.compensatedWorld.getWorldGeneration();
             }
 
             player.addRealTimeTaskNow(player.cameraEntity::reset);
@@ -201,15 +208,9 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                 }
 
                 // EVERYTHING gets reset on a cross dimensional teleport, clear chunks and entities!
-                if (isWorldChange(player, respawn)) {
+                if (worldChange) {
                     player.compensatedEntities.entityMap.clear();
-                    player.compensatedWorld.activePistons.clear();
-                    player.compensatedWorld.openShulkerBoxes.clear();
-                    ChunkSectionCache.releaseSharedSections(player.compensatedWorld);
-                    player.compensatedWorld.chunks.clear();
-                    player.compensatedWorld.clearPredictions();
-                    player.compensatedGeysers.clear();
-                    player.compensatedWorld.isRaining = false;
+                    player.compensatedWorld.applyWorldChange(targetGeneration);
                     player.checkManager.get(BadPacketsH.class).onWorldChange();
                 }
                 player.dimensionType = respawn.getDimensionType();
@@ -251,11 +252,16 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
 
     private static boolean isWorldChange(@NotNull GrimPlayer player, @NotNull WrapperPlayServerRespawn respawn) {
         if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_16) && PacketEvents.getAPI().getServerManager().getVersion().isNewerThan(ServerVersion.V_1_16)) {
-            return !Objects.equals(respawn.getWorldName().orElse(null), player.worldName);
+            String previousWorldName = player.compensatedWorld.getLastSentWorldName(player.worldName);
+            return !Objects.equals(respawn.getWorldName().orElse(null), previousWorldName);
         }
 
+        DimensionType previousDimensionType = player.compensatedWorld.getLastSentDimensionType(player.dimensionType);
+        if (previousDimensionType == null) {
+            return respawn.getDimensionType() != null;
+        }
         ClientVersion version = PacketEvents.getAPI().getServerManager().getVersion().toClientVersion();
-        return respawn.getDimensionType().getId(version) != player.dimensionType.getId(version)
-                || !Objects.equals(respawn.getDimensionType().getName(), player.dimensionType.getName());
+        return respawn.getDimensionType().getId(version) != previousDimensionType.getId(version)
+                || !Objects.equals(respawn.getDimensionType().getName(), previousDimensionType.getName());
     }
 }

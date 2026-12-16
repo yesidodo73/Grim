@@ -43,9 +43,11 @@ public class PacketBlockAction extends PacketListenerAbstract {
         Vector3i blockPos = blockAction.getBlockPosition();
         int actionId = blockAction.getActionId();
         int actionData = blockAction.getActionData();
-        int transaction = player.lastTransactionSent.get();
+        int transaction = player.compensatedWorld.getWorldTaskTransaction();
+        int worldGeneration = player.compensatedWorld.getWorldGeneration();
 
         player.latencyUtils.addRealTimeTask(transaction, () -> {
+            if (worldGeneration < player.compensatedWorld.getAppliedWorldGeneration()) return;
             WrappedBlockState existing = player.compensatedWorld.getBlock(blockPos);
             PistonData piston = PistonBlockEvent.handle(player, blockPos.getX(), blockPos.getY(), blockPos.getZ(), actionId, transaction);
             if (piston != null) {

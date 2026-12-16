@@ -61,6 +61,7 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 import lombok.Getter;
 import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.HashSet;
 import java.util.Iterator;
@@ -68,6 +69,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 // Inspired by https://github.com/GeyserMC/Geyser/blob/master/connector/src/main/java/org/geysermc/connector/network/session/cache/ChunkCache.java
 public class CompensatedWorld implements PacketWorld {
@@ -96,6 +98,16 @@ public class CompensatedWorld implements PacketWorld {
     private boolean isCurrentlyPredicting = false;
     public boolean isRaining = false;
 
+    // Monotonic world-change generation counters to prevent RESPAWN's deferred cleanup
+    // from wiping newly arrived chunks of the destination world or letting stale old-world
+    // packets mutate new-world state.
+    private final AtomicInteger worldGeneration = new AtomicInteger();
+    private final AtomicInteger pendingWorldChangeTransaction = new AtomicInteger(Integer.MIN_VALUE);
+    private volatile int appliedWorldGeneration = 0;
+    private volatile @Nullable DimensionType lastSentDimensionType;
+    private volatile @Nullable String lastSentWorldName;
+    private volatile boolean lastSentWorldInitialized = false;
+
     private final boolean noNegativeBlocks;
 
     public CompensatedWorld(@NotNull GrimPlayer player) {
@@ -117,8 +129,10 @@ public class CompensatedWorld implements PacketWorld {
         // A place or use item is only replayed at the client's next movement packet or transaction, so the server can
         // acknowledge it before we have predicted it. Look the predictions up once the client has this packet,
         // by then anything it acknowledges has been replayed
+        int expectedGeneration = getWorldGeneration();
         player.sendTransaction();
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+        player.latencyUtils.addRealTimeTask(getWorldTaskTransaction(), () -> {
+            if (expectedGeneration < appliedWorldGeneration) return;
             for (Iterator<Int2ObjectMap.Entry<List<Vector3i>>> it = serverIsCurrentlyProcessingThesePredictions.int2ObjectEntrySet().iterator(); it.hasNext(); ) {
                 Map.Entry<Integer, List<Vector3i>> iter = it.next();
                 if (iter.getKey() <= prediction) {
@@ -131,9 +145,11 @@ public class CompensatedWorld implements PacketWorld {
 
     public void handleBlockBreakAck(@NotNull Vector3i blockPos, int blockState, DiggingAction action, boolean accepted) {
         Pair<Vector3i, DiggingAction> key = new Pair<>(blockPos, action);
+        int expectedGeneration = getWorldGeneration();
         if (!accepted || action != DiggingAction.START_DIGGING || !unackedActions.containsKey(key)) {
             player.sendTransaction(); // This packet actually matters
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+            player.latencyUtils.addRealTimeTask(getWorldTaskTransaction(), () -> {
+                if (expectedGeneration < appliedWorldGeneration) return;
                 Vector3d playerPos = unackedActions.remove(key);
                 // No entry for clients outside 1.14.4 - 1.18.2, or when an earlier ack for the same block and action took it
                 if (playerPos == null) {
@@ -146,7 +162,8 @@ public class CompensatedWorld implements PacketWorld {
             unackedActions.remove(key);
         }
 
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+        player.latencyUtils.addRealTimeTask(getWorldTaskTransaction(), () -> {
+            if (expectedGeneration < appliedWorldGeneration) return;
             while (unackedActions.size() >= 50) {
                 this.unackedActions.removeFirst();
             }
@@ -271,6 +288,67 @@ public class CompensatedWorld implements PacketWorld {
         isCurrentlyPredicting = false;
     }
 
+    public int getWorldGeneration() {
+        return worldGeneration.get();
+    }
+
+    public int getAppliedWorldGeneration() {
+        return appliedWorldGeneration;
+    }
+
+    public int getWorldTaskTransaction() {
+        return Math.max(player.lastTransactionSent.get(), pendingWorldChangeTransaction.get());
+    }
+
+    public int advanceWorldGeneration(int minTransaction) {
+        pendingWorldChangeTransaction.accumulateAndGet(minTransaction, Math::max);
+        return worldGeneration.incrementAndGet();
+    }
+
+    public void setLastSentWorld(@Nullable DimensionType dimensionType, @Nullable String worldName) {
+        this.lastSentDimensionType = dimensionType;
+        this.lastSentWorldName = worldName;
+        this.lastSentWorldInitialized = true;
+    }
+
+    public @Nullable String getLastSentWorldName(@Nullable String fallback) {
+        return lastSentWorldInitialized ? lastSentWorldName : fallback;
+    }
+
+    public @Nullable DimensionType getLastSentDimensionType(@Nullable DimensionType fallback) {
+        return lastSentWorldInitialized ? lastSentDimensionType : fallback;
+    }
+
+    public void applyWorldChange(int targetGeneration) {
+        if (targetGeneration > appliedWorldGeneration) {
+            appliedWorldGeneration = targetGeneration;
+        }
+        activePistons.clear();
+        openShulkerBoxes.clear();
+        clearPredictions();
+        isRaining = false;
+
+        boolean retainedAnyChunk = false;
+        var iterator = chunks.long2ObjectEntrySet().iterator();
+        while (iterator.hasNext()) {
+            Long2ObjectMap.Entry<Column> entry = iterator.next();
+            Column column = entry.getValue();
+            if (column == null || column.worldGeneration() < targetGeneration) {
+                if (column != null) {
+                    ChunkSectionCache.releaseColumnSections(column);
+                    player.compensatedGeysers.removeChunk(column.x(), column.z(), column.chunks().length);
+                }
+                iterator.remove();
+            } else {
+                retainedAnyChunk = true;
+            }
+        }
+
+        if (!retainedAnyChunk) {
+            player.compensatedGeysers.clear();
+        }
+    }
+
     @Contract(pure = true)
     public static long chunkPositionToLong(int x, int z) {
         return ((x & 0xFFFFFFFFL) << 32L) | (z & 0xFFFFFFFFL);
@@ -322,6 +400,21 @@ public class CompensatedWorld implements PacketWorld {
 
     public void updateBlock(int x, int y, int z, int combinedID) {
         updateBlock(new Vector3i(x, y, z), combinedID);
+    }
+
+    public void updateBlock(int x, int y, int z, int combinedID, int expectedGeneration) {
+        updateBlock(new Vector3i(x, y, z), combinedID, expectedGeneration);
+    }
+
+    public void updateBlock(@NotNull Vector3i pos, int combinedID, int expectedGeneration) {
+        if (expectedGeneration < appliedWorldGeneration) {
+            return;
+        }
+        Column column = getChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        if (column != null && column.worldGeneration() != expectedGeneration) {
+            return;
+        }
+        updateBlock(pos, combinedID);
     }
 
     public void updateBlock(@NotNull Vector3i pos, int combinedID) {
@@ -724,9 +817,22 @@ public class CompensatedWorld implements PacketWorld {
 
     public void addToCache(Column chunk, int chunkX, int chunkZ, TileEntity[] tileEntities) {
         long chunkPosition = chunkPositionToLong(chunkX, chunkZ);
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+        int chunkGeneration = chunk.worldGeneration();
+        player.latencyUtils.addRealTimeTask(getWorldTaskTransaction(), () -> {
+            if (chunkGeneration < appliedWorldGeneration) {
+                ChunkSectionCache.releaseColumnSections(chunk);
+                return;
+            }
+            Column existing = chunks.get(chunkPosition);
+            if (existing != null && existing.worldGeneration() > chunkGeneration) {
+                ChunkSectionCache.releaseColumnSections(chunk);
+                return;
+            }
             Column previous = chunks.put(chunkPosition, ChunkSectionCache.shareColumnSections(chunk));
-            if (previous != null) ChunkSectionCache.releaseColumnSections(previous);
+            if (previous != null) {
+                ChunkSectionCache.releaseColumnSections(previous);
+                player.compensatedGeysers.removeChunk(chunkX, chunkZ, previous.chunks().length);
+            }
             player.compensatedGeysers.addChunkToCache(chunk, tileEntities, minHeight);
         });
     }
@@ -819,13 +925,22 @@ public class CompensatedWorld implements PacketWorld {
     }
 
     public void removeChunkLater(int chunkX, int chunkZ) {
+        removeChunkLater(chunkX, chunkZ, getWorldGeneration());
+    }
+
+    public void removeChunkLater(int chunkX, int chunkZ, int expectedGeneration) {
         long chunkPosition = chunkPositionToLong(chunkX, chunkZ);
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
-            Column column = chunks.remove(chunkPosition);
-            if (column != null) {
-                ChunkSectionCache.releaseColumnSections(column);
-                player.compensatedGeysers.removeChunk(chunkX, chunkZ, column.chunks().length);
+        player.latencyUtils.addRealTimeTask(getWorldTaskTransaction(), () -> {
+            if (expectedGeneration < appliedWorldGeneration) {
+                return;
             }
+            Column existing = chunks.get(chunkPosition);
+            if (existing == null || existing.worldGeneration() > expectedGeneration) {
+                return;
+            }
+            chunks.remove(chunkPosition);
+            ChunkSectionCache.releaseColumnSections(existing);
+            player.compensatedGeysers.removeChunk(chunkX, chunkZ, existing.chunks().length);
         });
     }
 

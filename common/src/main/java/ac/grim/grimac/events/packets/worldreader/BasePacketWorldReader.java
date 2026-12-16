@@ -88,8 +88,10 @@ public class BasePacketWorldReader extends PacketListenerAbstract {
             if (player == null) return;
 
             WrapperPlayServerChangeGameState newState = new WrapperPlayServerChangeGameState(event);
+            int worldGeneration = player.compensatedWorld.getWorldGeneration();
 
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+            player.latencyUtils.addRealTimeTask(player.compensatedWorld.getWorldTaskTransaction(), () -> {
+                if (worldGeneration < player.compensatedWorld.getAppliedWorldGeneration()) return;
                 if (newState.getReason() == WrapperPlayServerChangeGameState.Reason.BEGIN_RAINING) {
                     player.compensatedWorld.isRaining = true;
                 } else if (newState.getReason() == WrapperPlayServerChangeGameState.Reason.END_RAINING) {
@@ -130,12 +132,13 @@ public class BasePacketWorldReader extends PacketListenerAbstract {
         if (shouldPostTrans) {
             event.getTasksAfterSend().add(player::sendTransaction); // Player is in this unloaded chunk
         }
+        int worldGeneration = player.compensatedWorld.getWorldGeneration();
         if (isGroundUp) {
-            Column column = new Column(chunkX, chunkZ, chunks, new long[chunks.length], player.lastTransactionSent.get());
+            Column column = new Column(chunkX, chunkZ, chunks, new long[chunks.length], player.lastTransactionSent.get(), worldGeneration);
             player.compensatedWorld.addToCache(column, chunkX, chunkZ, tileEntities);
         } else {
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
-                ChunkSectionCache.mergeIncomingSections(player.compensatedWorld, chunkX, chunkZ, chunks);
+            player.latencyUtils.addRealTimeTask(player.compensatedWorld.getWorldTaskTransaction(), () -> {
+                ChunkSectionCache.mergeIncomingSections(player.compensatedWorld, chunkX, chunkZ, chunks, worldGeneration);
             });
         }
     }
@@ -155,7 +158,9 @@ public class BasePacketWorldReader extends PacketListenerAbstract {
                 player.lastTransSent + 2 < System.currentTimeMillis())
             player.sendTransaction();
 
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.compensatedWorld.updateBlock(blockPosition, blockChange.getBlockId()));
+        int worldGeneration = player.compensatedWorld.getWorldGeneration();
+        player.latencyUtils.addRealTimeTask(player.compensatedWorld.getWorldTaskTransaction(), () ->
+                player.compensatedWorld.updateBlock(blockPosition, blockChange.getBlockId(), worldGeneration));
     }
 
     public void handleMultiBlockChange(GrimPlayer player, PacketSendEvent event) {
@@ -172,10 +177,11 @@ public class BasePacketWorldReader extends PacketListenerAbstract {
             }
         }
 
+        int worldGeneration = player.compensatedWorld.getWorldGeneration();
         // Add a single runnable to prevent excessive memory use when there are lots of block changes
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+        player.latencyUtils.addRealTimeTask(player.compensatedWorld.getWorldTaskTransaction(), () -> {
             for (WrapperPlayServerMultiBlockChange.EncodedBlock blockChange : blocks) {
-                player.compensatedWorld.updateBlock(blockChange.getX(), blockChange.getY(), blockChange.getZ(), blockChange.getBlockId());
+                player.compensatedWorld.updateBlock(blockChange.getX(), blockChange.getY(), blockChange.getZ(), blockChange.getBlockId(), worldGeneration);
             }
         });
     }

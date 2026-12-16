@@ -300,9 +300,17 @@ public final class ChunkSectionCache {
     // Incoming sections are interned when chunk sharing is enabled, and any
     // shared section they replace is released.
     public static void mergeIncomingSections(CompensatedWorld world, int chunkX, int chunkZ, BaseChunk[] incoming) {
+        mergeIncomingSections(world, chunkX, chunkZ, incoming, world.getAppliedWorldGeneration());
+    }
+
+    public static void mergeIncomingSections(CompensatedWorld world, int chunkX, int chunkZ, BaseChunk[] incoming, int worldGeneration) {
+        if (worldGeneration < world.getAppliedWorldGeneration()) {
+            return;
+        }
+
         Column existing = world.getChunk(chunkX, chunkZ);
 
-        if (existing == null) {
+        if (existing == null || existing.worldGeneration() != worldGeneration) {
             // Corrupting the player's empty chunk is actually quite meaningless
             // You are able to set blocks inside it, and they do apply, it just always returns air despite what its data says
             // So go ahead, corrupt the player's empty chunk and make it no longer all air, it doesn't matter
